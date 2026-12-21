@@ -37,6 +37,8 @@ class PKPremiumHandler:
 
     @classmethod
     def hasPremium(self,mnu:menu):
+        if PKUserRegistration.is_self_hosted():
+            return True
         findingPremium = True
         consideredMenu = mnu
         if consideredMenu is None:

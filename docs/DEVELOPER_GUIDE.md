@@ -29,27 +29,66 @@ PKScreener is a comprehensive stock screening and analysis tool for the Indian (
 
 ### Prerequisites
 ```bash
-# Python 3.11+ recommended
+# Python 3.12 is the project target
 python --version
 
 # Install dependencies
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
+python -m pip install -r requirements-dev.txt
+python -m pip install --editable .
 
-# Optional: TA-Lib for advanced indicators
-# Follow instructions at: https://github.com/ta-lib/ta-lib-python
+# Windows virtual environment
+pyenv shell 3.12.10
+python -m venv --clear .venv
+& .\.venv\Scripts\python.exe -m pip install --upgrade pip
+& .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+& .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+& .\.venv\Scripts\python.exe -m pip install --editable .
 ```
 
 ### Running the Application
-```bash
-# CLI Mode
-python pkscreener/pkscreenercli.py
+```powershell
+# Interactive CLI
+& .\.venv\Scripts\python.exe -m pkscreener.pkscreenercli
 
-# With specific options
-python pkscreener/pkscreenercli.py -o "X:12:1"  # Run scanner X, index 12, option 1
+# CLI with self-hosted authentication mode
+& .\.venv\Scripts\python.exe -m pkscreener.pkscreenercli -a Y --selfhosted
 
-# Telegram Bot Mode
-python pkscreener/pkscreenerbot.py
+# One scanner run without menus
+& .\.venv\Scripts\python.exe -m pkscreener.pkscreenercli -a Y --selfhosted -o "X:12:9:2.5:" -e
+
+# Telegram bot
+& .\.venv\Scripts\python.exe -m pkscreener.pkscreenerbot
+
+# Telegram bot in self-hosted mode
+& .\.venv\Scripts\python.exe -m pkscreener.pkscreenerbot --selfhosted
 ```
+
+### CLI Menu Navigation
+
+Interactive CLI mode uses three menu levels:
+
+```text
+Top menu: X = Scanners
+Index:    12 = All Nifty stocks
+Scan:     9 = Volume gainers
+```
+
+For the volume-gainers example, press `X`, `12`, `9`, then enter `2.5` at the volume-ratio prompt.
+
+To run the same scan directly without menu prompts:
+
+```powershell
+& .\.venv\Scripts\python.exe -m pkscreener.pkscreenercli -a Y --selfhosted -o "X:12:9:2.5:" -e
+```
+
+Piped scans use `>|` to chain menu selections. For example:
+
+```powershell
+& .\.venv\Scripts\python.exe -m pkscreener.pkscreenercli -a Y --selfhosted -o "X:12:9:2.5:>|X:0:31:>|X:0:27:" -e
+```
+
+In Telegram, send `/start` for inline menus or `/help` for commands. The bot also supports direct commands such as `/X_0 STOCK_CODE_HERE`, `/X_0 STOCK_CODE1,STOCK_CODE2`, and `/F_0 STOCK_CODE1,STOCK_CODE2`.
 
 ### Environment Variables
 | Variable | Description | Default |
@@ -58,6 +97,23 @@ python pkscreener/pkscreenerbot.py
 | `PKDevTools_Default_Log_Level` | Logging level (10=DEBUG, 20=INFO) | 30 |
 | `CHAT_ID` | Telegram chat ID for notifications | Required for bot |
 | `TOKEN` | Telegram bot token | Required for bot |
+| `chat_idADMIN` | Telegram administrator/chat ID | Required for bot |
+| `SUBSCRIPTION_ENABLED` | Enable upstream subscription features | `0` for self-hosted |
+| `PKSCREENER_SELF_HOSTED` | Enable fork-local authentication mode | `1` for CLI self-hosted |
+
+For local startup, place secrets in the repository-root `.env.dev` file:
+
+```dotenv
+PKSCREENER_SELF_HOSTED=1
+SUBSCRIPTION_ENABLED=0
+CHAT_ID=your_channel_id
+TOKEN=your_bot_token
+chat_idADMIN=your_admin_chat_id
+```
+
+Do not commit `.env.dev`. It is ignored by the repository. The bot
+loader checks this root file first. A credential-free template is available at
+`pkscreener/.env.dev.example`.
 
 ---
 

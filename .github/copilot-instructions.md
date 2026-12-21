@@ -48,6 +48,32 @@ Normal interactive mode is:
 
 Normal mode can prompt for the Telegram UserID and OTP. Do not place credentials in repository files or in shell history/instruction files.
 
+For this fork's credential-free self-hosted mode:
+
+```powershell
+& .\.venv\Scripts\python.exe -m pkscreener.pkscreenercli -a Y --selfhosted
+& .\.venv\Scripts\python.exe -m pkscreener.pkscreenerbot
+& .\.venv\Scripts\python.exe -m pkscreener.pkscreenerbot --selfhosted
+```
+
+`--selfhosted` disables upstream Telegram/OTP and subscription checks. Keep bot credentials only in a local repository-root `.env.dev` or process environment:
+
+```dotenv
+PKSCREENER_SELF_HOSTED=1
+SUBSCRIPTION_ENABLED=0
+CHAT_ID=your_channel_id
+TOKEN=your_bot_token
+chat_idADMIN=your_admin_user_id
+```
+
+Never commit `.env.dev` or report secret values. A template without credentials is available at `pkscreener/.env.dev.example`. Direct bot startup reads repository-root `.env.dev` first.
+
+The volume-ratio prompt is a normal scanner prompt, not a freeze or Telegram prompt. Enter a positive number such as `2.5` and press Enter, or include it in a non-interactive scanner option:
+
+```powershell
+& .\.venv\Scripts\python.exe -m pkscreener.pkscreenercli -a Y --selfhosted -o "X:12:9:2.5:" -e
+```
+
 Run tests from the repository root:
 
 ```powershell

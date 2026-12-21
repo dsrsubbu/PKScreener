@@ -50,6 +50,10 @@ import re
 import sys
 import threading
 import traceback
+import argparse
+import sqlite3
+import queue
+import subprocess
 from datetime import datetime, time as dt_time
 from time import sleep, time
 import threading
@@ -284,6 +288,9 @@ monitor_proc = None
 configManager = ConfigManager.tools()
 bot_available=True
 
+local_scan_queue = queue.Queue()
+local_scan_worker_started = False
+
 # try:
 #     from telegram import __version_info__
 # except ImportError:
@@ -420,6 +427,199 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
+def is_self_hosted():
+    secrets = PKEnvironment().allSecrets
+    return (
+        str(os.environ.get("PKSCREENER_SELF_HOSTED", "")).strip() == "1"
+        or str(secrets.get("PKSCREENER_SELF_HOSTED", "")).strip() == "1"
+    )
+
+
+def notification_chat_id():
+    if Channel_Id is None:
+        return None
+    value = str(Channel_Id).strip()
+    if not value:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def send_notification(context, text, parse_mode="HTML"):
+    chat_id = notification_chat_id()
+    if chat_id is None:
+        return False
+    try:
+        context.bot.send_message(chat_id=chat_id, text=text, parse_mode=parse_mode)
+        return True
+    except Exception as e:
+        logger.warning("Could not send Telegram notification to configured chat: %s", e)
+        return False
+
+
+def start_local_scan_worker():
+    global local_scan_worker_started
+    if local_scan_worker_started:
+        return
+    local_scan_worker_started = True
+
+    def worker():
+        while True:
+            task = local_scan_queue.get()
+            if task is None:
+                local_scan_queue.task_done()
+                break
+            local_options, user_id, context, option_choices = task
+            report_dir = os.path.join(os.getcwd(), "results", "Reports")
+            os.makedirs(report_dir, exist_ok=True)
+            before = {
+                path: os.path.getmtime(path)
+                for path in [
+                    os.path.join(report_dir, name)
+                    for name in os.listdir(report_dir)
+                    if name.lower().endswith((".xlsx", ".csv"))
+                ]
+            }
+            log_dir = os.path.join(os.getcwd(), "results", "Logs")
+            os.makedirs(log_dir, exist_ok=True)
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            log_path = os.path.join(log_dir, f"bot_scan_{timestamp}.log")
+            try:
+                with open(log_path, "w", encoding="utf-8", errors="replace") as scan_log:
+                    process = subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-m",
+                            "pkscreener.pkscreenercli",
+                            "-a",
+                            "Y",
+                            "--selfhosted",
+                            "-o",
+                            local_options,
+                            "-e",
+                            "-u",
+                            str(user_id),
+                        ],
+                        cwd=os.getcwd(),
+                        stdout=scan_log,
+                        stderr=subprocess.STDOUT,
+                    )
+                    exit_code = process.wait()
+                new_reports = [
+                    os.path.join(report_dir, name)
+                    for name in os.listdir(report_dir)
+                    if name.lower().endswith((".xlsx", ".csv"))
+                    and (os.path.join(report_dir, name) not in before
+                         or os.path.getmtime(os.path.join(report_dir, name)) > before.get(os.path.join(report_dir, name), 0))
+                ]
+                new_reports.sort(key=os.path.getmtime, reverse=True)
+                if exit_code == 0 and new_reports:
+                    message = (
+                        f"Scan completed: {option_choices}\n"
+                        f"Report: {new_reports[0]}"
+                    )
+                elif exit_code == 0:
+                    message = (
+                        f"Scan completed with no report: {option_choices}\n"
+                        f"Log: {log_path}"
+                    )
+                else:
+                    message = (
+                        f"Scan failed with exit code {exit_code}: {option_choices}\n"
+                        f"Log: {log_path}"
+                    )
+                try:
+                    context.bot.send_message(chat_id=int(user_id), text=message)
+                except Exception as e:
+                    logger.warning("Could not notify bot user %s: %s", user_id, e)
+            except Exception as e:
+                logger.exception("Local bot scan crashed")
+                try:
+                    context.bot.send_message(
+                        chat_id=int(user_id),
+                        text=f"Could not run scan {option_choices}: {e}",
+                    )
+                except Exception:
+                    pass
+            finally:
+                local_scan_queue.task_done()
+
+    threading.Thread(target=worker, daemon=True, name="local-scan-worker").start()
+
+
+def initialize_self_hosted_database():
+    try:
+        from PKDevTools.classes import Archiver
+        db_path = os.path.join(Archiver.get_user_data_dir(), "local_cache.db")
+        os.makedirs(os.path.dirname(db_path), exist_ok=True)
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS users ("
+                "userid INTEGER PRIMARY KEY, "
+                "username TEXT, "
+                "name TEXT, "
+                "email TEXT, "
+                "mobile TEXT, "
+                "otpvaliduntil TEXT, "
+                "totptoken TEXT, "
+                "subscriptionmodel TEXT, "
+                "lastotp TEXT, "
+                "balance REAL DEFAULT 0)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS alertsubscriptions "
+                "(userId INTEGER PRIMARY KEY, balance REAL DEFAULT 0, scannerJobs TEXT)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS scannerjobs "
+                "(scannerId TEXT PRIMARY KEY, users TEXT)"
+            )
+            existing = {
+                row[1]
+                for row in conn.execute("PRAGMA table_info(users)").fetchall()
+            }
+            expected_users = [
+                "userid",
+                "username",
+                "name",
+                "email",
+                "mobile",
+                "otpvaliduntil",
+                "totptoken",
+                "subscriptionmodel",
+                "lastotp",
+            ]
+            if [row[1] for row in conn.execute("PRAGMA table_info(users)").fetchall()] != expected_users + ["balance"]:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS users_selfhosted ("
+                    "userid INTEGER PRIMARY KEY, "
+                    "username TEXT, "
+                    "name TEXT, "
+                    "email TEXT, "
+                    "mobile TEXT, "
+                    "otpvaliduntil TEXT, "
+                    "totptoken TEXT, "
+                    "subscriptionmodel TEXT, "
+                    "lastotp TEXT, "
+                    "balance REAL DEFAULT 0)"
+                )
+                copy_columns = [column for column in expected_users + ["balance"] if column in existing]
+                if copy_columns:
+                    selected = ", ".join(copy_columns)
+                    conn.execute(
+                        f"INSERT OR IGNORE INTO users_selfhosted ({selected}) "
+                        f"SELECT {selected} FROM users"
+                    )
+                conn.execute("DROP TABLE users")
+                conn.execute("ALTER TABLE users_selfhosted RENAME TO users")
+        return db_path
+    except Exception as e:
+        logger.warning("Could not initialize self-hosted local database: %s", e)
+        return None
+
+
 def registerUser(user, forceFetch=False, query=None):
     """
     Register a user in the system and retrieve their OTP and subscription information.
@@ -436,6 +636,8 @@ def registerUser(user, forceFetch=False, query=None):
             - alertUser: User's alert subscription information
     """
     otpValue, subsModel, subsValidity, alertUser = 0, 0, None, None
+    if is_self_hosted():
+        return otpValue, "Free", None, alertUser
     try:
         otpInterval = int(configManager.otpInterval)
     except (TypeError, ValueError):
@@ -518,6 +720,9 @@ def tryFetchFromServer(cache_file,repoOwner="pkjmesra",repoName="PKScreener",dir
         
 def loadRegisteredUsers():
     """Load all registered user IDs from the database into the local cache."""
+    if is_self_hosted():
+        initialize_self_hosted_database()
+        return
     dbManager = DBManager()
     users = dbManager.getUsers(fieldName="userid")
     userIDs = [user.userid for user in users]
@@ -797,7 +1002,12 @@ def start(update: Update, context: CallbackContext, updatedResults=None, monitor
 
     is_subscription_enabled = bool(int(PKEnvironment().SUBSCRIPTION_ENABLED))
     if updatedResults is None:
-        cmdText = f"\n/otp : To generate an OTP to login to PKScreener desktop console\n{'' if not is_subscription_enabled else '/check UPI_UTR_HERE_After_Making_Payment : To share transaction reference number to automatically enable subscription after making payment via UPI\n'}"
+        self_hosted = is_self_hosted()
+        cmdText = (
+            ""
+            if self_hosted
+            else f"\n/otp : To generate an OTP to login to PKScreener desktop console\n{'' if not is_subscription_enabled else '/check UPI_UTR_HERE_After_Making_Payment : To share transaction reference number to automatically enable subscription after making payment via UPI\n'}"
+        )
         for cmd in cmds:
             if cmd.menuKey not in TOP_LEVEL_MARKUP_SKIP_MENUS:
                 cmdText = f"{cmdText}\n{cmd.commandTextKey()} : {cmd.commandTextLabel()}"
@@ -827,12 +1037,10 @@ def start(update: Update, context: CallbackContext, updatedResults=None, monitor
             reply_markup=reply_markup,
             parse_mode="HTML"
         )
-    if Channel_Id is not None and len(str(Channel_Id)) > 0:
-        context.bot.send_message(
-            chat_id=int(f"-{Channel_Id}"),
-            text=f"Name: {user.first_name}, Username:@{user.username} with ID: {str(user.id)} started using the bot!\n{chosenBotMenuOption}",
-            parse_mode="HTML",
-        )
+    send_notification(
+        context,
+        f"Name: {user.first_name}, Username:@{user.username} with ID: {str(user.id)} started using the bot!\n{chosenBotMenuOption}",
+    )
     registerUser(user)
     # Tell ConversationHandler that we're in state `FIRST` now
     return START_ROUTES
@@ -1215,6 +1423,15 @@ def viewSubscriptionOptions(update: Update, context: CallbackContext, sendOTP=Fa
     subscriptionModelNames = ""
     is_subscription_enabled = bool(int(PKEnvironment().SUBSCRIPTION_ENABLED))
     if bot_available:
+        if is_self_hosted():
+            userText = f"<b>UserID</b> : <code>{user.id}</code>"
+            updatedResults = (
+                f"Self-hosted mode is enabled.\n{userText}\n"
+                "No Telegram OTP or paid subscription is required."
+            )
+            if hasattr(updateCarrier, "reply_text"):
+                updateCarrier.reply_text(updatedResults, parse_mode="HTML")
+            return START_ROUTES
         try:
             otpValue = 0
             alertUser = None
@@ -2188,11 +2405,10 @@ def Level2(update: Update, context: CallbackContext) -> str:
                 registerUser(user)
                 return START_ROUTES
         try:
-            if optionChoices != "" and Channel_Id is not None and len(str(Channel_Id)) > 0:
-                context.bot.send_message(
-                    chat_id=int(f"-{Channel_Id}"),
-                    text=f"Name: <b>{query.from_user.first_name}</b>, Username:@{query.from_user.username} with ID: <b>@{str(query.from_user.id)}</b> submitted scan request <b>{optionChoices}</b> to the bot!",
-                    parse_mode="HTML",
+            if optionChoices:
+                send_notification(
+                    context,
+                    f"Name: <b>{query.from_user.first_name}</b>, Username:@{query.from_user.username} with ID: <b>@{str(query.from_user.id)}</b> submitted scan request <b>{optionChoices}</b> to the bot!",
                 )
         except Exception as e: # pragma: no cover
             logger.error(e)
@@ -2348,12 +2564,13 @@ def default_markup(user=None, monitorIndex=0):
             callback_data="start",
         )
     )
-    lastRowMenus.append(
-        InlineKeyboardButton(
-            iconDict.get("otp") + "Get OTP",
-            callback_data="OTP",
+    if not is_self_hosted():
+        lastRowMenus.append(
+            InlineKeyboardButton(
+                iconDict.get("otp") + "Get OTP",
+                callback_data="OTP",
+            )
         )
-    )
     if len(inlineMenus) > 0:
         keyboard.append(inlineMenus)
     keyboard.append(lastRowMenus)
@@ -2387,13 +2604,23 @@ def sendUpdatedMenu(menuText, update: Update, context, reply_markup, replaceWhit
         reply_markup: Inline keyboard markup
         replaceWhiteSpaces (bool): Whether to clean up whitespace in the text
     """
+    menuText.replace("     ", "").replace("    ", "").replace("\t", "").replace(colorText.FAIL, "").replace(colorText.END, "").replace(colorText.WHITE, "") if replaceWhiteSpaces else menuText
+    menuText = f"{menuText}\nClick /start if you want to restart the session." if "/start" not in menuText else menuText
+    last_error = None
+    for attempt in range(3):
+        try:
+            editMessageText(query=update.callback_query, editedText=sanitiseTexts(menuText), reply_markup=reply_markup)
+            return
+        except Exception as e:
+            last_error = e
+            time.sleep(0.5 * (attempt + 1))
     try:
-        menuText.replace("     ", "").replace("    ", "").replace("\t", "").replace(colorText.FAIL, "").replace(colorText.END, "").replace(colorText.WHITE, "") if replaceWhiteSpaces else menuText
-        menuText = f"{menuText}\nClick /start if you want to restart the session." if "/start" not in menuText else menuText
-        editMessageText(query=update.callback_query, editedText=sanitiseTexts(menuText), reply_markup=reply_markup)
-    except Exception as e: # pragma: no cover
-        logger.log(e)
-        start(update, context)
+        if update.callback_query is not None:
+            update.callback_query.answer(text="Could not update menu; please use /start.", show_alert=False)
+        if update.message is not None:
+            update.message.reply_text(sanitiseTexts(menuText), reply_markup=reply_markup, parse_mode="HTML")
+    except Exception as e:
+        logger.exception("Could not send Telegram menu fallback: %s", last_error)
 
 
 def isUserSubscribed(user):
@@ -2406,8 +2633,14 @@ def isUserSubscribed(user):
     Returns:
         bool: True if user has active subscription, False otherwise
     """
+    if is_self_hosted():
+        return True
     if user is not None:
-        return PKUserSusbscriptions.userSubscribed(userID=str(user.id))
+        try:
+            return PKUserSusbscriptions.userSubscribed(userID=str(user.id))
+        except Exception as e:
+            logger.warning("Could not check subscription: %s", e)
+            return False
     return False
 
 
@@ -2449,6 +2682,31 @@ def launchScreener(options, user, context, optionChoices, update):
                 editMessageText(query=update.callback_query, editedText=sanitiseTexts(responseText), reply_markup=default_markup(user=user))
                 shareUpdateWithChannel(update=update, context=context, optionChoices=responseText)
                 sendSubscriptionOption(update, context, scanRequest)
+                return False
+
+        if is_self_hosted():
+            local_options = str(options).replace("::", ":").strip()
+            try:
+                start_local_scan_worker()
+                local_scan_queue.put((local_options, str(user.id), context, optionChoices))
+                queued_count = local_scan_queue.qsize()
+                responseText = (
+                    f"Queued local self-hosted scan for {optionChoices}.\n"
+                    f"Queue position: {queued_count}. "
+                    "Completion and report details will be sent when it finishes."
+                )
+                if update is not None and update.message is not None:
+                    update.message.reply_text(sanitiseTexts(responseText), reply_markup=default_markup(user=user), parse_mode="HTML")
+                else:
+                    editMessageText(query=update.callback_query, editedText=sanitiseTexts(responseText), reply_markup=default_markup(user=user))
+                return True
+            except Exception as e:
+                logger.exception("Could not launch local self-hosted scan")
+                responseText = f"Could not start the local scan: {e}"
+                if update is not None and update.message is not None:
+                    update.message.reply_text(sanitiseTexts(responseText), reply_markup=default_markup(user=user), parse_mode="HTML")
+                else:
+                    editMessageText(query=update.callback_query, editedText=sanitiseTexts(responseText), reply_markup=default_markup(user=user))
                 return False
 
         if str(optionChoices).upper().startswith("B"):
@@ -2564,6 +2822,8 @@ def sendSubscriptionOption(update: Update, context: CallbackContext, scanId):
             [{"text": f"Yes! Subscribe", "callback_data": f"SUB_{scanId}"}]
         ],
     }
+    if is_self_hosted():
+        return
     is_subscription_enabled = bool(int(PKEnvironment().SUBSCRIPTION_ENABLED))
     if is_subscription_enabled:
         message = f"🔴 <b>Please check your current alerts, balance and subscriptions using /OTP before subscribing for alerts</b>.🔴 If you are not already subscribed to this alert, would you like to subscribe to this (<b>{scanId}</b>) automated scan alert for a day during market hours (NSE - IST timezone)? You will need to pay ₹ {'40' if str(scanId).upper().startswith('P') else '31'} (One time) for automated alerts to <b>{scanId}</b> all day on the day of subscription. 🔴 If you say <b>Yes</b>, the corresponding charges will be deducted from your alerts balance!🔴"
@@ -2672,18 +2932,12 @@ def error_handler(update: object, context: CallbackContext) -> None:
 
     try:
         # Finally, send the message
-        if "telegram.error.Conflict" not in message and Channel_Id is not None and len(str(Channel_Id)) > 0:
-            context.bot.send_message(
-                chat_id=int(f"-{Channel_Id}"), text=message, parse_mode="HTML"
-            )
+        if "telegram.error.Conflict" not in message:
+            send_notification(context, message)
     except Exception: # pragma: no cover
         try:
-            if "telegram.error.Conflict" not in tb_string and Channel_Id is not None and len(str(Channel_Id)) > 0:
-                context.bot.send_message(
-                    chat_id=int(f"-{Channel_Id}"),
-                    text=tb_string,
-                    parse_mode="HTML",
-                )
+            if "telegram.error.Conflict" not in tb_string:
+                send_notification(context, tb_string)
         except Exception: # pragma: no cover
             print(tb_string)
     finally:
@@ -3106,10 +3360,7 @@ def shareUpdateWithChannel(update, context, optionChoices=""):
     """
     query = update.message or update.callback_query
     message = f"Name: <b>{query.from_user.first_name}</b>, Username:@{query.from_user.username} with ID: <b>@{str(query.from_user.id)}</b> began using ({optionChoices}) the bot!"
-    if Channel_Id is not None and len(str(Channel_Id)) > 0:
-        context.bot.send_message(
-            chat_id=int(f"-{Channel_Id}"), text=message, parse_mode="HTML"
-        )
+    send_notification(context, message)
 
 
 def help_command(update: Update, context: CallbackContext) -> None:
@@ -3178,10 +3429,7 @@ def help_command(update: Update, context: CallbackContext) -> None:
         )  #  \n\nThis bot restarts every hour starting at 5:30am IST until 10:30pm IST to keep it running on free servers. If it does not respond, please try again in a minutes to avoid the restart duration!
         query = update.message
         message = f"Name: <b>{query.from_user.first_name}</b>, Username:@{query.from_user.username} with ID: <b>@{str(query.from_user.id)}</b> began using the bot!"
-        if Channel_Id is not None and len(str(Channel_Id)) > 0:
-            context.bot.send_message(
-                chat_id=int(f"-{Channel_Id}"), text=message, parse_mode="HTML"
-            )
+        send_notification(context, message)
     registerUser(user)
 
 
@@ -3318,8 +3566,14 @@ def addCommandsForMenuItems(application):
 
 
 @ping(interval=300, instance=PKAnalyticsService(), prefix="bot_")
-def runpkscreenerbot(availability=True) -> None:
+def runpkscreenerbot(availability=True, self_hosted=None) -> None:
     """
+    if self_hosted is None:
+        self_hosted = is_self_hosted()
+    if self_hosted:
+        os.environ["PKSCREENER_SELF_HOSTED"] = "1"
+        os.environ["SUBSCRIPTION_ENABLED"] = "0"
+        initialize_self_hosted_database()
     Main entry point to run the PKScreener Telegram bot.
     
     Initializes the bot, sets up command handlers, conversation handlers,
@@ -3399,10 +3653,11 @@ def runpkscreenerbot(availability=True) -> None:
     # ...and the error handler
     dispatcher.add_error_handler(error_handler)
     if bot_available:
-        # Run the intraday monitor
-        initializeIntradayTimer()
         loadRegisteredUsers()
-        start_scheduled_workflow()
+        if not is_self_hosted():
+            # Upstream scheduling and intraday services require the upstream database.
+            initializeIntradayTimer()
+            start_scheduled_workflow()
     # Run the bot until the user presses Ctrl-C
     # application.run_polling(allowed_updates=Update.ALL_TYPES)
     # Start the Bot
@@ -3421,4 +3676,19 @@ def runpkscreenerbot(availability=True) -> None:
 
 
 if __name__ == "__main__":
-    runpkscreenerbot()
+    parser = argparse.ArgumentParser(description="Run the PKScreener Telegram bot")
+    parser.add_argument(
+        "--selfhosted",
+        action="store_true",
+        help="Run without upstream OTP or subscription database",
+    )
+    parser.add_argument(
+        "--botavailable",
+        action="store_true",
+        help="Mark the bot as available",
+    )
+    bot_args = parser.parse_args()
+    runpkscreenerbot(
+        availability=bot_args.botavailable or True,
+        self_hosted=bot_args.selfhosted,
+    )

@@ -53,6 +53,10 @@ class PKUserRegistration(SingletonMixin, metaclass=SingletonType):
         self._otp = 0
 
     @classmethod
+    def is_self_hosted(cls):
+        return str(os.environ.get("PKSCREENER_SELF_HOSTED", "")).strip() == "1"
+
+    @classmethod
     def populateSavedUserCreds(self):
         configManager = tools()
         configManager.getConfig(parser)
@@ -97,6 +101,8 @@ class PKUserRegistration(SingletonMixin, metaclass=SingletonType):
     @classmethod
     def validateToken(self, retrialCount=0):
         try:
+            if PKUserRegistration.is_self_hosted():
+                return True, ValidationResult.Success
             if "RUNNER" in os.environ.keys() or ("USER_ID" in os.environ.keys() and os.environ["USER_ID"] == str(PKUserRegistration().userID)):
                 return True, ValidationResult.Success
             # Clear any cached responses for this user
@@ -153,6 +159,8 @@ class PKUserRegistration(SingletonMixin, metaclass=SingletonType):
     @track_all("PKUserRegistration_login")
     def login(self, trialCount=0):
         try:
+            if PKUserRegistration.is_self_hosted():
+                return ValidationResult.Success
             configManager = tools()
             configManager.getConfig(parser)
             PKAnalyticsService().collectMetrics(user=configManager.userID if configManager.userID is not None and len(configManager.userID) > 0 else None, async_mode=True)

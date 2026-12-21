@@ -346,6 +346,12 @@ class ArgumentParser:
             help="Run in test-build mode",
             required=False,
         )
+        parser.add_argument(
+            "--selfhosted",
+            action="store_true",
+            help="Run without upstream Telegram/OTP or subscription checks",
+            required=False,
+        )
         
         # Progress/Status options
         parser.add_argument(
@@ -1489,7 +1495,10 @@ def pkscreenercli():
         except NameError:
             LoggedIn = False
         
-        auth_not_required = LoggedIn or args.telegram or args.bot or args.systemlaunched or args.testbuild
+        if args.selfhosted:
+            os.environ["PKSCREENER_SELF_HOSTED"] = "1"
+            os.environ["SUBSCRIPTION_ENABLED"] = "0"
+        auth_not_required = LoggedIn or args.telegram or args.bot or args.systemlaunched or args.testbuild or args.selfhosted
         if not auth_not_required:
             if not PKUserRegistration.login():
                 sys.exit(0)

@@ -42,6 +42,14 @@ class TestPKUserRegistration(unittest.TestCase):
         self.mock_user_registration.userID = self.mock_userID
         self.mock_user_registration.otp = self.mock_otp
 
+    @patch.dict("os.environ", {"PKSCREENER_SELF_HOSTED": "1"}, clear=False)
+    def test_self_hosted_login_and_validation(self):
+        self.assertTrue(PKUserRegistration.is_self_hosted())
+        self.assertEqual(PKUserRegistration.login(), ValidationResult.Success)
+        valid, reason = PKUserRegistration.validateToken()
+        self.assertTrue(valid)
+        self.assertEqual(reason, ValidationResult.Success)
+
     @patch("os.environ", {"RUNNER": "True"})
     def test_validateToken_runner_mode(self):
         """Test validateToken in RUNNER mode."""
