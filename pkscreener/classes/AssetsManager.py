@@ -1713,6 +1713,9 @@ class PKAssetsManager:
                 except: # pragma: no cover
                     pass
             configManager.deleteFileWithPattern(rootDir=outputFolder)
+        if downloadOnly and not use_intraday:
+            # The Nifty AI prediction (X:N:) reads the index from this pickle.
+            PKAssetsManager.ensureNiftyIndexInStockDict(stockDict)
         cache_file = os.path.join(outputFolder, fileName)
         if not os.path.exists(cache_file) or forceSave or (loadCount >= 0 and len(stockDict) > (loadCount + 1)):
             try:
@@ -1759,6 +1762,50 @@ class PKAssetsManager:
             OutputControls().printOutput(colorText.GREEN + f"[+] All files saved in directories:\n[+] {dirs_str}" + colorText.END)
             sys.exit(0) # Exit after download if cache already exists
         return cache_file
+
+    NIFTY_INDEX_KEY = "NIFTY 50"
+
+    @staticmethod
+    def niftyIndexToStockDictEntry(df):
+        """
+        Convert an OHLCV DataFrame of the Nifty 50 index into the
+        ``DataFrame.to_dict("split")`` shape used for every entry of the stock pickle.
+
+        Returns None when df is unusable (None, empty or no Close column).
+        """
+        if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+            return None
+        df = df.copy()
+        df.columns = [str(c).capitalize() for c in df.columns]
+        if "Close" not in df.columns:
+            return None
+        df = df[~df.index.duplicated(keep="last")].sort_index()
+        return df.to_dict("split")
+
+    @staticmethod
+    def ensureNiftyIndexInStockDict(stockDict, fetcher=None):
+        """
+        Make sure stockDict carries the "NIFTY 50" index entry that the Nifty AI
+        prediction (X:N:) reads from the stock pickle.
+
+        No-op if the entry is already present with at least 2 rows. Never raises;
+        returns True when the entry is present afterwards.
+        """
+        try:
+            key = PKAssetsManager.NIFTY_INDEX_KEY
+            existing = stockDict.get(key)
+            if isinstance(existing, dict) and len(existing.get("data", [])) >= 2:
+                return True
+            fetcher = fetcher if fetcher is not None else PKAssetsManager.fetcher
+            entry = PKAssetsManager.niftyIndexToStockDictEntry(fetcher.fetchNiftyIndexData())
+            if entry is None or len(entry.get("data", [])) < 2:
+                default_logger().warning("Could not add NIFTY 50 index data to the stock data")
+                return False
+            stockDict[key] = entry
+            return True
+        except Exception as e:  # pragma: no cover - never break a data download
+            default_logger().debug(f"ensureNiftyIndexInStockDict failed: {e}", exc_info=True)
+            return False
 
     @staticmethod
     def had_rate_limit_errors():
@@ -1962,7 +2009,7 @@ class PKAssetsManager:
                 if code in stockDict:
                     filtered_stockDict[code] = stockDict[code]
             stockDict = filtered_stockDict
-            default_logger().debug(f"Filtered to {len(stockDict)} requested stocks")
+            default_logger().debug(f"Pre-loaded data narrowed to {len(stockDict)} requested stocks")
         
         # if downloadOnly or isTrading:
         #     # We don't want to download from local stale pkl file or stale file at server
@@ -2139,6 +2186,13 @@ class PKAssetsManager:
         # See if we need to save stock data
         stockDataLoaded = stockDataLoaded or (len(stockDict) > 0 and (len(stockDict) != initialLoadCount))
         leftOutStocks = list(set(stockCodes)-set(list(stockDict.keys())))
+        if leftOutStocks:
+            # Symbols that the index list (e.g. NSE F&O) asked for but the data source
+            # (pkbrokers pickle) does not contain. They can't be screened.
+            default_logger().warning(
+                f"{len(leftOutStocks)} of {len(stockCodes)} requested stocks have no data in the loaded cache "
+                f"and will be skipped: {sorted(leftOutStocks)}"
+            )
         # if len(leftOutStocks) > int(len(stockCodes)*0.05) and not PKAssetsManager.had_rate_limit_errors():
         #     # More than 5 % of stocks are still remaining
         #     stockDict, _ = PKAssetsManager.downloadLatestData(stockDict,configManager,leftOutStocks,exchangeSuffix=exchangeSuffix,downloadOnly=downloadOnly,numStocksPerIteration=len(leftOutStocks) if leftOutStocks is not None else 0)
@@ -2214,10 +2268,10 @@ class PKAssetsManager:
             listStockCodes_v2 = [code for code in listStockCodes if not str(code).isdigit()]
             listStockCodes = listStockCodes_v2
             # Apply stockCodes filter if provided
-            # if stockCodes and len(stockCodes) > 0:
-            #     listStockCodes_v3 = [code for code in listStockCodes if code in stockCodes]
-            #     listStockCodes = listStockCodes_v3
-            #     default_logger().debug(f"Filtered local pickle to {len(listStockCodes)} requested stocks")
+            if stockCodes and len(stockCodes) > 0:
+                requested = set(stockCodes)
+                listStockCodes = [code for code in listStockCodes if code in requested]
+                default_logger().debug(f"Filtered local pickle to {len(listStockCodes)} requested stocks")
             
             _mergeTimer = phase_timer("mergeLocalPickle")
             _mergeTimer.__enter__()

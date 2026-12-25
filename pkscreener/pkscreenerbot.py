@@ -289,6 +289,8 @@ from PKDevTools.classes.GmailReader import PKGmailReader
 from pkscreener.classes.MenuOptions import MenuRenderStyle, menu, menus,MAX_MENU_OPTION
 from pkscreener.classes.WorkflowManager import run_workflow
 import pkscreener.classes.AlertSubscriptions as AlertSubs
+import pkscreener.classes.ScanEntitlements as Entitlements
+from pkscreener.classes import TelegramUI
 import pkscreener.classes.ConfigManager as ConfigManager
 from pkscreener.classes.PKAnalytics import PKAnalyticsService, AnalyticsCategory, AnalyticsAction, AnalyticsLabel
 from PKDevTools.classes.FunctionTimeouts import ping
@@ -335,13 +337,6 @@ class PKLocalCache(SingletonMixin, metaclass=SingletonType):
         super(PKLocalCache, self).__init__()
         self.registeredIDs = []
 
-# Enable logging
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
-)
-# set higher logging level for httpx to avoid all GET and POST requests being logged
-logging.getLogger("httpx").setLevel(logging.WARNING)
-
 logger = default_logger()
 
 # # State definitions for top level conversation
@@ -370,6 +365,8 @@ QR_CODE_PAYMENT_LINK = "upi://pay?pa=PKSCREENER@APL&pn=PKSCREENER&tn=undefined&a
 
 # Menu configuration constants
 TOP_LEVEL_SCANNER_MENUS = ["X", "B","DV", "P"]
+# Main-screen buttons: the scanners plus the Intraday Monitor ("MI_<index>")
+TOP_LEVEL_BUTTON_MENUS = TOP_LEVEL_SCANNER_MENUS + ["MI"]
 TOP_LEVEL_SCANNER_SKIP_MENUS = ["M", "MI", "S", "F", "G", "C", "T", "D", "I", "E", "U", "L", "Z", "P"]
 TOP_LEVEL_MARKUP_SKIP_MENUS = TOP_LEVEL_SCANNER_SKIP_MENUS[:len(TOP_LEVEL_SCANNER_SKIP_MENUS)-1]
 TOP_LEVEL_MARKUP_SKIP_MENUS.extend(["X","P","B"])
@@ -432,9 +429,18 @@ class PKLocalCache(SingletonMixin, metaclass=SingletonType):
 
 
 # Enable logging
+class _SkipHandledPKLogs(logging.Filter):
+    """The "pkscreener" logger has its own handlers; skip its records on the root handler
+    so that bot messages are not printed twice."""
+    def filter(self, record):
+        return not (record.name.startswith("pkscreener") and logging.getLogger("pkscreener").handlers)
+
+
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
 )
+for _rootHandler in logging.getLogger().handlers:
+    _rootHandler.addFilter(_SkipHandledPKLogs())
 # set higher logging level for httpx to avoid all GET and POST requests being logged
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
@@ -501,8 +507,9 @@ def registerUser(user, forceFetch=False, query=None):
             username=user.username,
             validityIntervalInSeconds=otpInterval,
         )
-        if not is_subscription_enabled or str(pdfOtp).strip() not in ("", "0"):
-            otpValue = pdfOtp
+        # The OTP is the PDF's password: if the PDF could not be published, an OTP taken from the DB
+        # can never open it, so do not hand one out (the user is told to retry instead).
+        otpValue = pdfOtp
         # Let's try and download the PDF ourselves for upto 30 seconds
         trial_attempt = 0
         max_trial = 3
@@ -616,9 +623,11 @@ def sanitiseTexts(text):
     Returns:
         str: Text truncated to maximum allowed length (4096 characters)
     """
-    MAX_MSG_LENGTH = 4096
+    # Leave room for the version header editMessageText prepends, and never cut a tag in
+    # half or leave one open (Telegram rejects the whole message if the HTML is invalid).
+    MAX_MSG_LENGTH = 4000
     if len(text) > MAX_MSG_LENGTH:
-        return text[:MAX_MSG_LENGTH]
+        return TelegramUI.safe_truncate_html(text, MAX_MSG_LENGTH)
     return text
 
 
@@ -652,12 +661,22 @@ def updateSubscription(userid, subvalue, subtype="add"):
         ghp_token = PKEnvironment().allSecrets["PKG"]
         resp = run_workflow(workflowType="O", repo="PKScreener", owner="pkjmesra", branch=branch, ghp_token=ghp_token, workflow_name=workflow_name, workflow_postData=workflow_postData)
         if resp is not None and resp.status_code != 204:
-            updatedResults = f"{updatedResults} Uh oh! We ran into a problem enabling your subscription.\nPlease reach out to @ItsOnlyPK to resolve."
+            updatedResults = "Uh oh! We ran into a problem enabling your subscription. Please reach out to @ItsOnlyPK to resolve."
     except Exception as e:
         logger.error(e)
-        updatedResults = f"{updatedResults} Uh oh! We ran into a problem enabling your subscription.\nPlease reach out to @ItsOnlyPK to resolve."
+        updatedResults = "Uh oh! We ran into a problem enabling your subscription. Please reach out to @ItsOnlyPK to resolve."
         pass
     return updatedResults
+
+
+def refreshConsoleAccess(userid):
+    """
+    A paid alert plan also unlocks the console app: ask the Sub Data workflow to rebuild the user's
+    OTP PDF (PKDevTools grants the model from the alert tables). It runs hourly anyway; this makes it
+    immediate. Fire-and-forget in a thread so the Telegram reply is never delayed or failed by it.
+    """
+    import threading
+    threading.Thread(target=updateSubscription, args=(userid, 0, "update"), daemon=True).start()
 
 
 def matchUTR(update: Update, context: CallbackContext) -> str:
@@ -696,7 +715,7 @@ def matchUTR(update: Update, context: CallbackContext) -> str:
         # If that happens, we won't be able to run bots or scanners
         # without incurring heavy charges. Let's run in the 
         # unavailable mode instead until this gets fixed.
-        updatedResults = APOLOGY_TEXT
+        updatedResults = TelegramUI.bot_unavailable_card(APOLOGY_TEXT)
     
     if bot_available:
         msg = update.effective_message
@@ -711,19 +730,19 @@ def matchUTR(update: Update, context: CallbackContext) -> str:
             sendAnalytics(f"check_{args[0]}",user.id)
             matchedTran = PKGmailReader.matchUTR(utr=args[0])
             if matchedTran is not None:
-                updatedResults = f"We have found the following transaction for the provided UTR:\n{matchedTran}\nYour subscription is being enabled soon!\nPlease check with /OTP in the next couple of minutes!\nThank you for trusting PKScreener!"
+                updatedResults = TelegramUI.utr_found_card(matchedTran if isinstance(matchedTran, dict) else {"Transaction": matchedTran})
                 try:
                     results = updateSubscription(user.id, int(float(matchedTran.get("amountPaid"))))
                     if results is not None:
-                        updatedResults = results
+                        updatedResults = TelegramUI.status_card("error", "Could not enable your subscription", results)
                 except Exception as e:
                     logger.error(e)
-                    updatedResults = f"{updatedResults} Uh oh! We ran into a problem enabling your subscription.\nPlease reach out to @ItsOnlyPK to resolve."
+                    updatedResults = TelegramUI.status_card("error", "Could not enable your subscription", "Uh oh! We ran into a problem enabling your subscription. Please reach out to @ItsOnlyPK to resolve.")
                     pass
             else:
-                updatedResults = "We could not find any transaction details with the provided UTR.\nUPI transaction reference number is a 12-digit alphanumeric/numeric code that serves as a unique identifier for transactions. It is also known as the Unique Transaction Reference (UTR) number.\nYou can find your UPI reference number in the UPI-enabled app you used to make the transaction.\nFor example, you can find your UPI reference number in the History section of Google Pay. \nIn the Paytm app, you can find it by clicking View Details.\nIf you still cannot find it, please drop a message with transaction details/snapshot to @ItsOnlyPK to enable subscription."
+                updatedResults = TelegramUI.utr_not_found_card()
         else:
-            updatedResults = "Did you forget to include the UTR number with /Check ?\nYou should use it like this:\n/Check UTR_Here\nUPI transaction reference number is a 12-digit alphanumeric/numeric code that serves as a unique identifier for transactions. It is also known as the Unique Transaction Reference (UTR) number.\nYou can find your UPI reference number in the UPI-enabled app you used to make the transaction.\nFor example, you can find your UPI reference number in the History section of Google Pay. \nIn the Paytm app, you can find it by clicking View Details.\nIf you still cannot find it, please drop a message with transaction details/snapshot to @ItsOnlyPK to enable subscription."
+            updatedResults = TelegramUI.utr_usage_card()
     update.message.reply_text(sanitiseTexts(updatedResults), reply_markup=default_markup(user=user), parse_mode="HTML")
     shareUpdateWithChannel(update=update, context=context, optionChoices=f"/otp\n{updatedResults}")
     return START_ROUTES
@@ -739,7 +758,7 @@ def editMessageText(query, editedText, reply_markup):
         reply_markup: Inline keyboard markup for the edited message
     """
     # .replace(microsecond=0).isoformat()
-    editedText = f"PKScreener <b>v{VERSION}</b>\n{PKDateUtilities.currentDateTime()}:\n{editedText}"
+    editedText = f"<b>📈 PKScreener v{VERSION}</b> <i>· {PKDateUtilities.currentDateTime().strftime('%d %b %Y, %H:%M')}</i>\n{editedText}"
     if query is not None and hasattr(query, "edit_message_text"):
         query.edit_message_text(text=editedText, reply_markup=reply_markup, parse_mode="HTML")
 
@@ -816,7 +835,7 @@ def start(update: Update, context: CallbackContext, updatedResults=None, monitor
         # If that happens, we won't be able to run bots or scanners
         # without incurring heavy charges. Let's run in the 
         # unavailable mode instead until this gets fixed.
-        updatedResults = APOLOGY_TEXT
+        updatedResults = TelegramUI.bot_unavailable_card(APOLOGY_TEXT)
     # Build InlineKeyboard where each button has a displayed text
     # and a string as callback_data
     # The keyboard is a list of button rows, where each row is in turn
@@ -834,25 +853,23 @@ def start(update: Update, context: CallbackContext, updatedResults=None, monitor
 
     is_subscription_enabled = bool(int(PKEnvironment().SUBSCRIPTION_ENABLED))
     if updatedResults is None:
-        checkCmdText = "" if not is_subscription_enabled else "/check UPI_UTR_HERE_After_Making_Payment : To share transaction reference number to automatically enable subscription after making payment via UPI\n"
-        cmdText = f"\n/otp : To generate an OTP to login to PKScreener desktop console\n{checkCmdText}"
-        for cmd in cmds:
-            if cmd.menuKey not in TOP_LEVEL_MARKUP_SKIP_MENUS:
-                cmdText = f"{cmdText}\n{cmd.commandTextKey()} : {cmd.commandTextLabel()}"
-        tosDisclaimerText = "By using this Software, you agree to\n[+] having read through the <a href='https://pkjmesra.github.io/PKScreener/Disclaimer.txt'>Disclaimer</a>\n[+] and accept <a href='https://pkjmesra.github.io/PKScreener/tos.txt'>Terms Of Service</a> of PKScreener.\n[+] If that is not the case, you MUST immediately terminate using PKScreener and exit now!\n"
-        menuText = f"Welcome {user.first_name}, {(user.username)}!\n{tosDisclaimerText}Please choose a menu option by selecting a button from below.{cmdText}"
+        menuCommands = [
+            (cmd.commandTextKey(), cmd.commandTextLabel())
+            for cmd in cmds
+            if cmd.menuKey not in TOP_LEVEL_MARKUP_SKIP_MENUS
+        ]
+        isPipedMenu = False
         try:
-            if updateCarrier is not None and hasattr(updateCarrier, "data") and updateCarrier.data is not None and updateCarrier.data == "CP":
-                menuText = f"Piped Scanners are available using /P . Click on this /P to begin using piped scanners. To use other scanners, choose a menu option by selecting a button from below.\n{cmdText}"
+            isPipedMenu = bool(updateCarrier is not None and hasattr(updateCarrier, "data") and updateCarrier.data is not None and updateCarrier.data == "CP")
         except Exception as e: # pragma: no cover
             logger.error(e)
-            pass
-        menuText = f"{menuText}\nClick /start if you want to restart the session."
+        menuText = TelegramUI.welcome_card(
+            user.first_name, menuCommands, version=VERSION,
+            subscription_enabled=is_subscription_enabled, piped_only=isPipedMenu,
+        )
     else:
         if not isUserSubscribed(user):
-            _premiumText1 = "" if not is_subscription_enabled else "This scan request is, however, protected and is only available to premium subscribers. It seems like you are not subscribed to the paid/premium subscription to PKScreener.\nPlease checkout all premium options by sending out a request:\n/OTP\nFor basic/unpaid users, you can try out the following:\n/X_0 StockCode1,StockCode2,etc.\n/X_N\n/X_1"
-            updatedResults = f"Thank you for choosing Intraday Monitor!\n{_premiumText1}"
-            updatedResults = f"{updatedResults}\nClick /start if you want to restart the session."
+            updatedResults = TelegramUI.premium_required_card(is_subscription_enabled)
         chosenBotMenuOption = f"{chosenBotMenuOption}\nInt. Monitor. MonitorIndex:{monitorIndex}\n{updatedResults}"
         menuText = updatedResults
     # Send message with text and appended InlineKeyboard
@@ -890,10 +907,26 @@ def removeMonitorFile():
     while index < configManager.maxDashboardWidgetsPerRow * configManager.maxNumResultRowsInMonitor:
         try:
             os.remove(f"{filePath}_{index}.txt")
+        except FileNotFoundError:
+            pass  # nothing to clean up, e.g. on the first launch of the day
         except Exception as e: # pragma: no cover
             logger.error(e)
-            pass
         index += 1
+
+
+def _spawnLoggedProcess(args, logFileName):
+    """
+    Start a child process whose stdout/stderr go to ``logFileName`` in the user data dir,
+    so that its logs and progress bars never mix with the bot's console output.
+    """
+    from subprocess import Popen, DEVNULL
+    from PKDevTools.classes import Archiver
+    logFile = open(os.path.join(Archiver.get_user_data_dir(), logFileName), "ab")
+    try:
+        return Popen(args, stdin=DEVNULL, stdout=logFile, stderr=logFile,
+                     start_new_session=(os.name != "nt"))
+    finally:
+        logFile.close()  # the child keeps its own copy of the descriptor
 
 
 def launchIntradayMonitor():
@@ -946,7 +979,7 @@ def launchIntradayMonitor():
                 appArgs.append("-l")
             else:
                 appArgs.append("-p")
-            monitor_proc = Popen(appArgs)
+            monitor_proc = _spawnLoggedProcess(appArgs, "intraday_monitor.log")
             logger.info(f"{launcher} -a Y -m 'X' -p --telegram launched")
         else:
             result_outputs = "Intraday Monitor is already running/launching, but the results are being prepared. Try again in the next few seconds."
@@ -1276,7 +1309,7 @@ def viewSubscriptionOptions(update: Update, context: CallbackContext, sendOTP=Fa
         # If that happens, we won't be able to run bots or scanners
         # without incurring heavy charges. Let's run in the 
         # unavailable mode instead until this gets fixed.
-        updatedResults = APOLOGY_TEXT
+        updatedResults = TelegramUI.bot_unavailable_card(APOLOGY_TEXT)
     
     reply_markup = default_markup(user=user)
     # Initialize variables to avoid UnboundLocalError
@@ -1338,11 +1371,11 @@ def viewSubscriptionOptions(update: Update, context: CallbackContext, sendOTP=Fa
             scannerJobsSubscribed, subscriptionModelNames)
         if sendOTP:
             if otpValue == 0:
-                updatedResults = f"We are having difficulty generating OTP for your {userText}. Please try again later or reach out to @ItsOnlyPK."
+                updatedResults = TelegramUI.otp_unavailable_card(user.id)
             else:
-                updatedResults = f"Please use the following to login to PKScreener:\n{userText}\n<b>OTP</b>     : <code>{otpValue}</code>{planDetails}"
+                updatedResults = TelegramUI.otp_card(user.id, otpValue, planDetails)
         else:
-            updatedResults = planDetails
+            updatedResults = TelegramUI.card("Your subscription", icon="💳", lines=[planDetails.strip("\n")]) if planDetails and planDetails.strip() else TelegramUI.status_card("info", "Your subscription", "No plan details to show right now.")
         
         #Add new buttons with alert subscription options to cancel
         if alertSubscriptionsAvailable(user) and alertUser is not None:
@@ -1402,6 +1435,12 @@ def subscribeToScannerAlerts(update: Update, context: CallbackContext) -> str:
             query.answer(text="Processing your request...", show_alert=False)
         except Exception as e:
             logger.error(f"Error answering callback query: {e}")
+    choice = AlertSubs.parseRenewChoiceRequest(query.data)
+    if choice is not None:
+        # An All_Scans package was tapped: ask once whether it should renew itself
+        editMessageText(query=query, editedText=AlertSubs.renewChoiceText(*choice),
+                        reply_markup={"inline_keyboard": AlertSubs.renewChoiceButtons(*choice)})
+        return START_ROUTES
     parsed = AlertSubs.parseSubscribeRequest(query.data)
     if parsed is None:
         start(update, context)
@@ -1436,6 +1475,12 @@ def subscribeToScannerAlerts(update: Update, context: CallbackContext) -> str:
     # upi://pay?pa=PKScreener@APL&pn=PKScreener&cu=INR
     payWall = f"Please pay to subscribe:\n1. Using UPI(India) to <a href='https://tinyurl.com/v7h3t233'>PKScreener@APL</a> or\n2. Proudly <a href='https://github.com/sponsors/pkjmesra?frequency=recurring&sponsor=pkjmesra&cache={int(time() / 86400)}'>sponsor</a>\nPlease use\n/check UPI_UTR_HERE_After_Making_Payment to share transaction reference number to automatically update your balance after making payment via UPI.\nAfter that you can try re-subscribing!\nIf you still face any problem, please drop a message to @ItsOnlyPK along with UTR and Scan details on Telegram after paying to enable subscription manually."
     dbManager = DBManager()
+    # A single-scan plan holds exactly one scan; extra scans need an All_Scans package.
+    subscribeAllowed, denialReason = Entitlements.canSubscribeToScan(dbManager, user.id, scanId, plan)
+    if not subscribeAllowed:
+        menuText = f"{Entitlements.denialText(denialReason, scanId)}\nClick /start if you want to restart the session."
+        editMessageText(query=query, editedText=sanitiseTexts(menuText), reply_markup=default_markup(user=user))
+        return START_ROUTES
     # Charge and register atomically: never subscribes without enough balance.
     status, balance = AlertSubs.subscribeUser(
         dbManager, user.id, scanId, requiredBalance, plan=plan,
@@ -1456,6 +1501,7 @@ def subscribeToScannerAlerts(update: Update, context: CallbackContext) -> str:
             menuText = f"{menuText}\n<b>Auto-renew is on</b>: when this validity ends, ₹ {requiredBalance} will be deducted from your alerts balance at the next market open and the package continues. If your balance is short it stops and you will be told. You can turn it off from the Subscriptions button."
         markNotifiedIfMarketOpen(user.id)
         ensureSubscriptionMonitor(scanId, user)
+        refreshConsoleAccess(user.id)
     elif status == AlertSubs.ALREADY_SUBSCRIBED:
         menuText = f"You are already subscribed to <b>{what}</b> (or a package that covers it) ! Alerts will be delivered as and when they are raised during market hours on a market-open day. <b>You need to subscribe every morning for any specific alert.</b>"
         ensureSubscriptionMonitor(scanId, user)
@@ -1885,23 +1931,23 @@ def manual_trigger(update: Update, context: CallbackContext) -> None:
     user = update.effective_user
     # Only allow owner or admins to manually trigger
     if user.username != OWNER_USER:
-        update.message.reply_text("❌ You don't have permission to manually trigger scans.")
+        update.message.reply_text(TelegramUI.status_line("error", "You don't have permission to manually trigger scans."), parse_mode="HTML")
         return
     
-    update.message.reply_text("🔄 Manually triggering production scans workflow...")
+    update.message.reply_text(TelegramUI.status_line("working", "Manually triggering production scans workflow..."), parse_mode="HTML")
     triggers = get_workflow_triggers()
     for hour, minute, repo, wf_name in triggers:
         logger.info(f"🕐 Trigger time {hour:02d}:{minute:02d} IST. Manually triggering – firing workflow {repo}/{wf_name}")
         success, response = trigger_prod_scans_workflow(repo=repo, workflow_name=wf_name)
         if success:
-            update.message.reply_text(f"✅ {repo}/{wf_name} Workflow triggered successfully!")
+            update.message.reply_text(TelegramUI.status_line("success", f"{repo}/{wf_name} workflow triggered successfully!"), parse_mode="HTML")
         else:
-            update.message.reply_text(f"❌ Failed to trigger workflow - {repo}/{wf_name} Check logs for details: {response}")
+            update.message.reply_text(TelegramUI.status_line("error", f"Failed to trigger workflow - {repo}/{wf_name}. Check logs for details: {response}"), parse_mode="HTML")
             if response.status_code in [401,403]:
                 github_token = PKEnvironment().allSecrets.get('CI_PAT')
                 success, response = trigger_prod_scans_workflow(repo=repo, workflow_name=wf_name, github_token=github_token)
                 if success:
-                    update.message.reply_text(f"✅ {repo}/{wf_name} Workflow triggered successfully in the 2nd attempt!")
+                    update.message.reply_text(TelegramUI.status_line("success", f"{repo}/{wf_name} workflow triggered successfully in the 2nd attempt!"), parse_mode="HTML")
 
 
 def stop_trigger(update: Update, context: CallbackContext) -> None:
@@ -1928,11 +1974,11 @@ def stop_trigger(update: Update, context: CallbackContext) -> None:
     user = update.effective_user
     # Only allow owner or admins
     if user.username != OWNER_USER:
-        update.message.reply_text("❌ You don't have permission to stop the trigger.")
+        update.message.reply_text(TelegramUI.status_line("error", "You don't have permission to stop the trigger."), parse_mode="HTML")
         return
     
     stop_scheduled_workflow()
-    update.message.reply_text("🛑 Scheduled workflow trigger stopped.")
+    update.message.reply_text(TelegramUI.status_line("stop", "Scheduled workflow trigger stopped."), parse_mode="HTML")
 
 def sendAnalytics(data, userId=""):
     try:
@@ -1979,7 +2025,7 @@ def XScanners(update: Update, context: CallbackContext) -> str:
             logger.error(f"Error answering callback query: {e}")
     data = str(query.data).upper().replace("C", "")
     sendAnalytics(str(query.data).upper(),user.id)
-    if data[0:2] not in TOP_LEVEL_SCANNER_MENUS:
+    if data[0:2] not in TOP_LEVEL_BUTTON_MENUS:
         # Someone is trying to send commands we do not support
         return start(update, context)
     global bot_available
@@ -1995,6 +2041,8 @@ def XScanners(update: Update, context: CallbackContext) -> str:
         return START_ROUTES
     ########################### Intraday Monitor ##############################
     if data.startswith("MI"): # Intraday monitor
+        if not canUseIntradayMonitor(user):
+            return start(update, context)
         monitorIndex = int(data.split("_")[1])
         result_outputs, filePath = launchIntradayMonitor()
         if filePath is not None:
@@ -2529,7 +2577,7 @@ def handleHousekeeping(update: Update, context: CallbackContext) -> str:
         str: START_ROUTES conversation state
     """
     updateCarrier = None
-    menuText = "Not implemented yet..."
+    menuText = TelegramUI.status_card("info", "Not available yet", "This housekeeping option is not implemented yet.")
     shouldSendUpdate = False
     if update is None:
         return
@@ -2560,34 +2608,51 @@ def handleHousekeeping(update: Update, context: CallbackContext) -> str:
     if selection == "GAU":
         activeUsers = dbMgr.getUsers(fieldName="userId")
         if activeUsers is not None:
-            menuText = f"Number of all registered users in the DB: {len(activeUsers)}"
+            menuText = TelegramUI.card("Registered users", icon="👥", lines=[TelegramUI.kv("🔢", "Total in the DB", len(activeUsers))])
     elif selection == "GAP":
         payingUsers = dbMgr.getPayingUsers()
         if payingUsers is not None and len(payingUsers) > 0:
-            menuText = "Here are all the paying users:"
-            header = "UserID".ljust(10, '#') + " : " + "UserName".ljust(10, '#') + " : " + "Subs.".ljust(5, '#') + " : " + "Bal.".ljust(5, '#')
-            menuText = f"{menuText}\n{header}"
+            tableRows = ["UserID".ljust(10) + " : " + "UserName".ljust(10) + " : " + "Subs.".ljust(5) + " : " + "Bal.".ljust(5)]
             for payingUser in payingUsers:
-                menuText = f"{menuText}\n{str(payingUser.userid).ljust(10, '#')} : {str(payingUser.username).ljust(10, '#')} : {str(payingUser.subscriptionmodel).ljust(5, '#')} : {str(payingUser.balance).ljust(5, '#')}"
+                tableRows.append(f"{str(payingUser.userid).ljust(10)} : {str(payingUser.username).ljust(10)} : {str(payingUser.subscriptionmodel).ljust(5)} : {str(payingUser.balance).ljust(5)}")
+            menuText = TelegramUI.card("Paying users", icon="💎", lines=[f"<pre>{TelegramUI.esc(chr(10).join(tableRows))}</pre>"])
     elif selection == "UUB":
         user_states[user.id] = f"{selection}_awaiting_input_1"  # Set user state
-        menuText = "Please enter a userID for whom to update balance:"
+        menuText = TelegramUI.card("Update balance", icon="💰", lines=["✍️ Please enter the userID for whom to update the balance:"])
     elif selection in ["EUS", "DUS"]:
         user_states[user.id] = f"{selection}_awaiting_input_1"  # Set user state
-        menuText = "Please enter a userID for whom to update subscription:"
+        menuText = TelegramUI.card("Update subscription", icon="💎", lines=["✍️ Please enter the userID for whom to update the subscription:"])
     elif selection == "GAS":
         scanners = dbMgr.scannerJobsWithActiveUsers()
         if scanners is not None:
             if len(scanners) > 0:
-                menuText = f"Number of all scans running today in the DB: {len(scanners)}"
-                for scanner in scanners:
-                    scanID = scanner.scannerId
-                    subUsers = ", ".join(scanner.userIds)
-                    menuText = f"{menuText}\nScanner: {scanID} : Users: {subUsers}"
+                menuText = TelegramUI.card(
+                    "Scans running today", icon="📡",
+                    lines=[TelegramUI.kv("🔢", "Number of scans", len(scanners))],
+                    items=[f"▸ <b>{TelegramUI.esc(scanner.scannerId)}</b> — users: {TelegramUI.esc(', '.join(scanner.userIds))}" for scanner in scanners],
+                )
             else:
-                menuText = "No users are subscribed for alerts today!"
+                menuText = TelegramUI.status_card("info", "No alert subscribers", "No users are subscribed for alerts today!")
     editMessageText(query=query, editedText=menuText, reply_markup=reply_markup)
     return START_ROUTES
+
+
+def canUseIntradayMonitor(user):
+    """
+    The Intraday Monitor is for OWNER_USER at any time, and for a user holding an alert
+    subscription valid today, during NSE trading hours.
+    """
+    if user is None:
+        return False
+    if getattr(user, "username", None) == OWNER_USER:
+        return True
+    try:
+        if not (PKDateUtilities.isTradingTime() and not PKDateUtilities.isTodayHoliday()[0]):
+            return False
+        return alertSubscriptionsAvailable(user) and AlertSubs.hasActiveSubscription(DBManager(), user.id)
+    except Exception as e: # pragma: no cover
+        logger.debug(e)
+        return False
 
 
 def default_markup(user=None, monitorIndex=0):
@@ -2606,7 +2671,7 @@ def default_markup(user=None, monitorIndex=0):
             asList=True,
             renderStyle=MenuRenderStyle.STANDALONE,
         )
-    if (PKDateUtilities.isTradingTime() and not PKDateUtilities.isTodayHoliday()[0]) or ("PKDevTools_Default_Log_Level" in os.environ.keys()) or sys.argv[0].endswith(".py"):
+    if canUseIntradayMonitor(user):
         mns.append(menu().create(f"MI_{monitorIndex}", "👩‍💻 🚀 Intraday Monitor", 2))
     hskMenus = []
     if user is not None and user.username == OWNER_USER:
@@ -2626,7 +2691,7 @@ def default_markup(user=None, monitorIndex=0):
     # https://emojidb.org/otp-emojis
     iconDict = {"X": "🕵️‍♂️ 🔍 ", "B": "📈 🎯 ", "P": "🧨 💥 ", "MI": "", "DV": "", "VS": "🔔 📣 ", "start": "🟢 🏁 ", "HS": "🕵️‍♂️ ", "otp": "🔐 "}
     for mnu in mns:
-        if mnu.menuKey[0:2] in TOP_LEVEL_SCANNER_MENUS:
+        if mnu.menuKey[0:2] in TOP_LEVEL_BUTTON_MENUS:
             rowIndex += 1
             inlineMenus.append(
                 InlineKeyboardButton(
@@ -2731,29 +2796,32 @@ def launchScreener(options, user, context, optionChoices, update):
     """
     try:
         scanRequest = optionChoices.replace(" ", "").replace(">", "_").replace(":", "_").replace("_D", "").upper()
-        userSubs = isUserSubscribed(user)
+        is_subscription_enabled = bool(int(PKEnvironment().SUBSCRIPTION_ENABLED))
+        # Basic scans are free for all. Any other scan needs a plan that covers THAT scan:
+        # All_Scans_*, or the one scan a single-scan plan was bought for (ScanEntitlements).
+        scanAllowed, denialReason = True, Entitlements.ALLOWED
+        if is_subscription_enabled:
+            try:
+                scanAllowed, denialReason = Entitlements.canRequestScan(DBManager(), user.id, scanRequest)
+            except Exception as e: # pragma: no cover
+                logger.error(e)
+                scanAllowed, denialReason = Entitlements.isBasicScan(scanRequest), Entitlements.NEED_SUBSCRIPTION
         try:
-            PKAnalyticsService().send_event("bot_scan", {"bot_userid": str(user.id), "bot_username": str(user.username), "scan_id": str(scanRequest), "user_subscribed": userSubs})
+            PKAnalyticsService().send_event("bot_scan", {"bot_userid": str(user.id), "bot_username": str(user.username), "scan_id": str(scanRequest), "user_subscribed": scanAllowed})
         except Exception as e:
             pass
-        is_subscription_enabled = bool(int(PKEnvironment().SUBSCRIPTION_ENABLED))
-        if is_subscription_enabled and not userSubs:
-            basicSubscriptions = ["X_0", "X_N", "X_1_"]
-            isBasicScanRequest = False
-            for basicSub in basicSubscriptions:
-                if basicSub in scanRequest:
-                    isBasicScanRequest = True
-                    break
-            if not isBasicScanRequest:
-                responseText = f"Thank you for choosing {scanRequest}!\n This {'Backtest' if str(scanRequest).startswith('B') else 'Scan'} request is, however, protected and is only available to premium subscribers. It seems like you are not subscribed to the paid/premium subscription to PKScreener.\nPlease checkout all premium options by sending out a request:\n/OTP\nFor basic/unpaid users, you can try out the following:\n/X_0 StockCode1,StockCode2,etc.\n/X_N\n/X_1\n"
-                if update is not None and update.message is not None:
-                    update.message.reply_text(sanitiseTexts(responseText), reply_markup=default_markup(user=user), parse_mode="HTML")
-                else:
-                    responseText = f"{responseText}\nClick /start if you want to restart the session."
+        if is_subscription_enabled and not scanAllowed:
+            responseText = TelegramUI.premium_blocked_card(scanRequest, is_backtest=str(scanRequest).startswith('B'))
+            extra = Entitlements.denialText(denialReason, scanRequest)
+            if extra:
+                responseText = f"{responseText}\n{extra}"
+            if update is not None and update.message is not None:
+                update.message.reply_text(sanitiseTexts(responseText), reply_markup=default_markup(user=user), parse_mode="HTML")
+            else:
                 editMessageText(query=update.callback_query, editedText=sanitiseTexts(responseText), reply_markup=default_markup(user=user))
-                shareUpdateWithChannel(update=update, context=context, optionChoices=responseText)
-                sendSubscriptionOption(update, context, scanRequest)
-                return False
+            shareUpdateWithChannel(update=update, context=context, optionChoices=responseText)
+            sendSubscriptionOption(update, context, scanRequest)
+            return False
 
         if str(optionChoices).upper().startswith("B"):
             optionChoices = optionChoices.replace(" ", "").replace(">", "_").replace(":", "_").replace("_D", "")
@@ -2761,14 +2829,16 @@ def launchScreener(options, user, context, optionChoices, update):
                 optionChoices = optionChoices[:-1]
             if str(optionChoices).split("_")[2] == "6" and str(optionChoices).split("_")[3] == "7":
                 optionChoices = f"{optionChoices}_3" # Lorenzian Any/All
-            responseText = f"Thank you for choosing {optionChoices}!\nHere are the results:\nInsights: https://pkjmesra.github.io/PKScreener/Backtest-Reports/PKScreener_{optionChoices}_Insights_DateSorted.html"
-            responseText = f"{responseText}\nSummary: https://pkjmesra.github.io/PKScreener/Backtest-Reports/PKScreener_{optionChoices}_Summary_StockSorted.html"
-            responseText = f"{responseText}\nStock-wise: https://pkjmesra.github.io/PKScreener/Backtest-Reports/PKScreener_{optionChoices}_backtest_result_StockSorted.html"
-            responseText = f"{responseText}\nOther Reports: https://pkjmesra.github.io/PKScreener/BacktestReports.html"
+            reportBase = "https://pkjmesra.github.io/PKScreener/Backtest-Reports"
+            responseText = TelegramUI.backtest_links_card(optionChoices, [
+                ("Insights", f"{reportBase}/PKScreener_{optionChoices}_Insights_DateSorted.html"),
+                ("Summary", f"{reportBase}/PKScreener_{optionChoices}_Summary_StockSorted.html"),
+                ("Stock-wise", f"{reportBase}/PKScreener_{optionChoices}_backtest_result_StockSorted.html"),
+                ("Other reports", "https://pkjmesra.github.io/PKScreener/BacktestReports.html"),
+            ])
             if update is not None and update.message is not None:
                 update.message.reply_text(sanitiseTexts(responseText), reply_markup=default_markup(user=user), parse_mode="HTML")
             else:
-                responseText = f"{responseText}\nClick /start if you want to restart the session."
                 editMessageText(query=update.callback_query, editedText=sanitiseTexts(responseText), reply_markup=default_markup(user=user))
             shareUpdateWithChannel(
                 update=update, context=context, optionChoices=optionChoices
@@ -2870,7 +2940,7 @@ def sendSubscriptionOption(update: Update, context: CallbackContext, scanId):
                 and AlertSubs.isUserSubscribedToScan(DBManager(), user.id, scanId):
             context.bot.send_message(chat_id=user.id, text=AlertSubs.alreadySubscribedText(scanId), parse_mode="HTML")
             return
-        message = f"🔴 <b>Please check your current alerts, balance and subscriptions using /OTP before subscribing for alerts</b>.🔴 Would you like automated alerts for <b>{scanId}</b> during market hours (NSE - IST timezone)? Pick a package below: this one scan for a day, auto-renew daily from your alerts balance for as long as it lasts (no need to subscribe afresh every morning), or one of the All_Scans packages (every alert for a day, week, month, 6 months or a year). 🔴 The charge is deducted from your alerts balance when you pick a plan!🔴"
+        message = TelegramUI.subscribe_prompt_card(scanId)
         if len(str(scanId).strip()) > 0 and not str(scanId).startswith("B"):
             context.bot.send_message(
                 chat_id=user.id, text=message, reply_markup=reply_markup, parse_mode="HTML"
@@ -2894,8 +2964,7 @@ def end(update: Update, context: CallbackContext) -> str:
             query.answer(text="Processing your request...", show_alert=False)
         except Exception as e:
             logger.error(f"Error answering callback query: {e}")
-    responseText = f"See https://github.com/pkjmesra/PKScreener/?cache={int(time() / 86400)} for more details or join https://t.me/PKScreener. \nSee you next time!"
-    responseText = f"{responseText}\nClick /start if you want to restart the session."
+    responseText = TelegramUI.goodbye_card(f"https://github.com/pkjmesra/PKScreener/?cache={int(time() / 86400)}")
     editMessageText(query=query, editedText=sanitiseTexts(responseText), reply_markup=default_markup(query.from_user))
     return ConversationHandler.END
 
@@ -2993,7 +3062,7 @@ def error_handler(update: object, context: CallbackContext) -> None:
     finally:
         if "telegram.error.Conflict" not in message:
             sendUpdatedMenu(
-                menuText="Aw snap! We encountered an error. Please try again using /start .\n", 
+                menuText=TelegramUI.error_card(), 
                 update=update, context=context, 
                 reply_markup=default_markup()
             )
@@ -3088,7 +3157,7 @@ def command_handler(update: Update, context: CallbackContext) -> None:
             cmdText = f"{cmdText}\n\nFor option 0 [Screen stocks by the stock name], please type in the command in the following format\n/X_0 SBIN\n or \n/X_0_0 SBIN\nand hit send where SBIN is the NSE stock code.For multiple stocks, you can type in \n/X_0 SBIN,ICICIBANK,OtherStocks\nYou can put in any number of stocks separated by space or comma(,)."
         """Send a message when the command /help is issued."""
         cmdText = f"{cmdText}\nClick /start if you want to restart the session."
-        update.message.reply_text(sanitiseTexts(f"Choose an option:\n{cmdText}"), reply_markup=default_markup(user=user), parse_mode="HTML")
+        update.message.reply_text(sanitiseTexts(TelegramUI.menu_text_card(cmdText)), reply_markup=default_markup(user=user), parse_mode="HTML")
         return START_ROUTES
 
     if update.message is None:
@@ -3125,7 +3194,7 @@ def command_handler(update: Update, context: CallbackContext) -> None:
                 cmdText = "For option 0 [Screen stocks by the stock name], please type in the command in the following format\n/X_0 SBIN or /X_0_0 SBIN and hit send where SBIN is the NSE stock code.For multiple stocks, you can type in /X_0 SBIN,ICICIBANK,OtherStocks . You can put in any number of stocks separated by space or comma(,)."
             """Send a message when the command /help is issued."""
             cmdText = f"{cmdText}\nClick /start if you want to restart the session."
-            update.message.reply_text(sanitiseTexts(f"Choose an option:\n{cmdText}"), reply_markup=default_markup(user=user), parse_mode="HTML")
+            update.message.reply_text(sanitiseTexts(TelegramUI.menu_text_card(cmdText)), reply_markup=default_markup(user=user), parse_mode="HTML")
             return START_ROUTES
 
     if "p_" in cmd:
@@ -3157,7 +3226,7 @@ def command_handler(update: Update, context: CallbackContext) -> None:
                     f"{cmdText}\n\n{cmd_item.commandTextKey()} for {cmd_item.commandTextLabel()}"
                 )
             cmdText = f"{cmdText}\nClick /start if you want to restart the session."
-            update.message.reply_text(sanitiseTexts(f"Choose an option:\n{cmdText}"), reply_markup=default_markup(user=user), parse_mode="HTML")
+            update.message.reply_text(sanitiseTexts(TelegramUI.menu_text_card(cmdText)), reply_markup=default_markup(user=user), parse_mode="HTML")
             return START_ROUTES
         elif len(selection) == 3:
             m0.renderForMenu(
@@ -3172,7 +3241,7 @@ def command_handler(update: Update, context: CallbackContext) -> None:
                     f"{cmdText}\n\n/{cmd.upper()}{indexCmd.commandTextKey().replace('/X', '')} for Piped scan of {indexCmd.commandTextLabel().replace('Scanners >', cmd.upper() + ' >')}"
                 )
             cmdText = f"{cmdText}\nClick /start if you want to restart the session."
-            update.message.reply_text(sanitiseTexts(f"Choose an option:\n{cmdText}"), reply_markup=default_markup(user=user), parse_mode="HTML")
+            update.message.reply_text(sanitiseTexts(TelegramUI.menu_text_card(cmdText)), reply_markup=default_markup(user=user), parse_mode="HTML")
             return START_ROUTES
         elif len(selection) == 4:
             options = ":".join(selection)
@@ -3231,7 +3300,7 @@ def command_handler(update: Update, context: CallbackContext) -> None:
                 cmdText = "For option 0 [Screen stocks by the stock name], please type in the command in the following format\n/X_0 SBIN or /X_0_0 SBIN and hit send where SBIN is the NSE stock code.For multiple stocks, you can type in /X_0 SBIN,ICICIBANK,OtherStocks. You can put in any number of stocks separated by space or comma(,)."
                 """Send a message when the command /help is issued."""
                 cmdText = f"{cmdText}\nClick /start if you want to restart the session."
-                update.message.reply_text(sanitiseTexts(f"Choose an option:\n{cmdText}"), reply_markup=default_markup(user=user), parse_mode="HTML")
+                update.message.reply_text(sanitiseTexts(TelegramUI.menu_text_card(cmdText)), reply_markup=default_markup(user=user), parse_mode="HTML")
                 return START_ROUTES
             cmds = m2.renderForMenu(
                 selectedMenu=selectedMenu,
@@ -3244,7 +3313,7 @@ def command_handler(update: Update, context: CallbackContext) -> None:
                     f"{cmdText}\n\n{cmd_item.commandTextKey()} for {cmd_item.commandTextLabel()}"
                 )
             cmdText = f"{cmdText}\nClick /start if you want to restart the session."
-            update.message.reply_text(sanitiseTexts(f"Choose an option:\n{cmdText}"), reply_markup=default_markup(user=user), parse_mode="HTML")
+            update.message.reply_text(sanitiseTexts(TelegramUI.menu_text_card(cmdText)), reply_markup=default_markup(user=user), parse_mode="HTML")
             return START_ROUTES
         elif len(selection) == 3:
             m0.renderForMenu(
@@ -3282,7 +3351,7 @@ def command_handler(update: Update, context: CallbackContext) -> None:
                 for cmd_item in cmds:
                     cmdText = f"{cmdText}\n\n{cmd_item.commandTextKey()} for {cmd_item.commandTextLabel()}"
                 cmdText = f"{cmdText}\nClick /start if you want to restart the session."
-                update.message.reply_text(sanitiseTexts(f"Choose an option:\n{cmdText}"), reply_markup=default_markup(user=user), parse_mode="HTML")
+                update.message.reply_text(sanitiseTexts(TelegramUI.menu_text_card(cmdText)), reply_markup=default_markup(user=user), parse_mode="HTML")
                 return START_ROUTES
             else:
                 if selection[2] == "4":  # Last N days
@@ -3340,7 +3409,7 @@ def command_handler(update: Update, context: CallbackContext) -> None:
                         for cmd_item in cmds:
                             cmdText = f"{cmdText}\n\n{cmd_item.commandTextKey()} for {cmd_item.commandTextLabel()}"
                         cmdText = f"{cmdText}\nClick /start if you want to restart the session."
-                        update.message.reply_text(sanitiseTexts(f"Choose an option:\n{cmdText}"), reply_markup=default_markup(user=user), parse_mode="HTML")
+                        update.message.reply_text(sanitiseTexts(TelegramUI.menu_text_card(cmdText)), reply_markup=default_markup(user=user), parse_mode="HTML")
                         return START_ROUTES
 
             options = ":".join(selection)
@@ -3364,7 +3433,7 @@ def command_handler(update: Update, context: CallbackContext) -> None:
         elif cmd == "h":
             showSendHelpInfo(defaultAnswer='Y', user=str(update.message.from_user.id))
         return START_ROUTES
-    update.message.reply_text(sanitiseTexts(f"{cmd.upper()} : Not implemented yet!"), reply_markup=default_markup(user=user), parse_mode="HTML")
+    update.message.reply_text(sanitiseTexts(TelegramUI.not_implemented_card(cmd.upper())), reply_markup=default_markup(user=user), parse_mode="HTML")
     help_command(update=update, context=context)
 
 
@@ -3391,7 +3460,7 @@ def sendRequestSubmitted(optionChoices, update, context):
             return
     # Get user that sent /start and log his name
     user = updateCarrier.from_user
-    menuText = f"Thank you for choosing {optionChoices}. You will receive the notification/results in about 1-2 minutes! \nConsider donating to help cover the basic server and maintenance costs:\nUPI: <a href='https://tinyurl.com/v7h3t233'>PKScreener@APL</a> \nor <a href='https://github.com/sponsors/pkjmesra?frequency=recurring&sponsor=pkjmesra&cache={int(time() / 86400)}'>sponsor</a>"
+    menuText = TelegramUI.request_submitted_card(optionChoices, f"https://github.com/sponsors/pkjmesra?frequency=recurring&sponsor=pkjmesra&cache={int(time() / 86400)}")
     update.message.reply_text(sanitiseTexts(menuText), reply_markup=default_markup(user=user), parse_mode="HTML")
     # help_command(update=update, context=context)
     shareUpdateWithChannel(
@@ -3451,14 +3520,14 @@ def help_command(update: Update, context: CallbackContext) -> None:
         if "_awaiting_input_1" in user_states[user.id]:
             hskCmd = user_states[user.id].split("_")[0]
             user_states[user.id] = f"{hskCmd}_awaiting_input_2_{updateCarrier.text}"
-            update.message.reply_text(f"{'Balance' if hskCmd == 'UUB' else 'Subscription'} to be updated for entered userID: {updateCarrier.text} ✅\nPlease enter the {'Balance' if hskCmd == 'UUB' else 'Subscription'} value:")
+            update.message.reply_text(TelegramUI.card(f"Update {'balance' if hskCmd == 'UUB' else 'subscription'}", icon="✅", lines=[TelegramUI.kv("🆔", "UserID", updateCarrier.text, code=True), f"✍️ Please enter the {'balance' if hskCmd == 'UUB' else 'subscription'} value:"]), parse_mode="HTML")
             return START_ROUTES
         elif "_awaiting_input_2_" in user_states[user.id]:
             hskCmd = user_states[user.id].split("_")[0]
             userID = user_states[user.id].split("_")[-1]
             results = updateSubscription(int(userID), float(updateCarrier.text), subtype="remove" if hskCmd == "DUS" else "add")
             if results is None:
-                update.message.reply_text(f"✅ {'Balance' if hskCmd == 'UUB' else 'Subscription'} update for userID: {userID} with {'Balance' if hskCmd == 'UUB' else 'Subscription'} value: {updateCarrier.text} triggered!\nPlease check with Get Paying users in a few minutes!")
+                update.message.reply_text(TelegramUI.card(f"{'Balance' if hskCmd == 'UUB' else 'Subscription'} update triggered", icon="✅", lines=[TelegramUI.kv("🆔", "UserID", userID, code=True), TelegramUI.kv("🔢", "Value", updateCarrier.text, code=True), "⏳ Please check with Get Paying users in a few minutes."]), parse_mode="HTML")
             # Clear user state
             del user_states[user.id]
             return START_ROUTES
@@ -3469,15 +3538,16 @@ def help_command(update: Update, context: CallbackContext) -> None:
         asList=True,
         renderStyle=MenuRenderStyle.STANDALONE,
     )
-    cmdText = "/otp to generate an OTP to login to PKScreener desktop console\n/check UPI_UTR_HERE_After_Making_Payment to share transaction reference number to automatically enable subscription after making payment via UPI"
-    for cmd in cmds:
-        if cmd.menuKey not in TOP_LEVEL_MARKUP_SKIP_MENUS:
-            cmdText = f"{cmdText}\n{cmd.commandTextKey()} : {cmd.commandTextLabel()}"
+    helpCommands = [
+        (cmd.commandTextKey(), cmd.commandTextLabel())
+        for cmd in cmds
+        if cmd.menuKey not in TOP_LEVEL_MARKUP_SKIP_MENUS
+    ]
     
     """Send a message when the command /help is issued."""
     if update is not None and update.message is not None:
         update.message.reply_text(
-            sanitiseTexts(f"You can begin by typing in /start (Recommended) and hit send!\nOR\nChoose an option:\n{cmdText}\nWe recommend you start by clicking on this /start"),
+            sanitiseTexts(TelegramUI.help_card(helpCommands, subscription_enabled=bool(int(PKEnvironment().SUBSCRIPTION_ENABLED)))),
             reply_markup=default_markup(user=user), parse_mode="HTML"
         )  #  \n\nThis bot restarts every hour starting at 5:30am IST until 10:30pm IST to keep it running on free servers. If it does not respond, please try again in a minutes to avoid the restart duration!
         query = update.message
