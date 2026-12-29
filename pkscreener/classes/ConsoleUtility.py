@@ -24,6 +24,7 @@
 """
 import os
 import platform
+import sys
 import pandas as pd
 import logging as log
 
@@ -58,6 +59,36 @@ class PKConsoleTools:
     # ========================================================================
     
     @staticmethod
+    def bannerEnabled():
+        """The banner (ASCII art + market status) is shown only when the ``showBanner`` config flag is on.
+        Off by default, in the classic console and in the multi-window UI alike."""
+        try:
+            from pkscreener.classes import ConfigManager
+            return bool(getattr(ConfigManager.tools(), "showBanner", False))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _tui_banner_provider(art_text):
+        """Banner source for the multi-window UI's periodic refresh: fresh market status, and every
+        few refreshes a new random art. Runs in the UI's own thread; never prints."""
+        state = {"art": art_text, "compact": False}
+
+        def provider(new_art=False, compact=None):
+            """compact=True: shortest art (results on screen); False: a regular art again; None: as it was."""
+            if compact is not None:
+                state["compact"] = bool(compact)
+            if state["compact"]:
+                art = getArtText(compact=True)
+            else:
+                if new_art:
+                    state["art"] = getArtText()
+                art = state["art"]
+            text = colorText.GREEN + f"{art}\n" + colorText.END + f"{marketStatus()}"
+            return text.encode('utf-8').decode(STD_ENCODING)
+        return provider
+
+    @staticmethod
     def clearScreen(userArgs=None, clearAlways=False, forceTop=False):
         """
         Clear the console screen and optionally display the application header.
@@ -72,6 +103,40 @@ class PKConsoleTools:
             - Returns early if running as RUNNER or in production build mode
             - Returns early if running intraday analysis
         """
+        from pkscreener.classes import tui
+        if tui.is_active():
+            # Multi-window UI: menus/prompts live in the Command window, the banner goes to the
+            # Banner & Progress window. Results are never wiped by a menu cycle (forceTop); a
+            # new menu cycle only starts a fresh Command transcript.
+            final = tui.in_final()   # a clear issued while tables print must not reroute them
+            if not final:
+                tui.phase("command")
+            if clearAlways:
+                tui.clear("cmd")
+                tui.clear("main")
+                try:
+                    if not PKConsoleTools.bannerEnabled():
+                        tui.get_ui().banner_provider = None
+                        tui.get_ui().set_banner("")
+                        return
+                    art_text = getArtText()
+                    art = colorText.GREEN + f"{art_text}\n" + colorText.END + f"{marketStatus()}"
+                    tui.get_ui().set_banner(art.encode('utf-8').decode(STD_ENCODING))
+                    tui.get_ui().banner_provider = PKConsoleTools._tui_banner_provider(art_text)
+                    tui.get_ui()._banner_compact = False     # a regular banner was just drawn ...
+                    tui.get_ui().fit_banner_to_mode()        # ... results/monitor on screen: shrink it again
+                    # One in-band write: channel switch + banner + switch back travel together, so output of
+                    # another thread can never land between them and the banner can only reach Progress.
+                    from pkscreener.classes.tui.router import marker
+                    sys.stdout.write(marker("ch", "main") + art.encode('utf-8').decode(STD_ENCODING) + "\n"
+                                     + marker("ch", ""))
+                    sys.stdout.flush()
+                except Exception as e:
+                    default_logger().debug(e, exc_info=True)
+            elif not final:
+                tui.clear("cmd")
+            return
+
         # Skip clearing in timing/benchmark mode
         if 'timeit' in os.environ.keys() or ("PKDevTools_Default_Log_Level" in os.environ.keys() and os.environ["PKDevTools_Default_Log_Level"] == str(log.DEBUG)):
             return
@@ -98,7 +163,7 @@ class PKConsoleTools:
                 OutputControls().lines = 10
                 OutputControls().moveCursorToStartPosition()
                 
-            if clearAlways or OutputControls().enableMultipleLineOutput:
+            if (clearAlways or OutputControls().enableMultipleLineOutput) and PKConsoleTools.bannerEnabled():
                 art = colorText.GREEN + f"{getArtText()}\n" + colorText.END + f"{marketStatus()}"
                 OutputControls().printOutput(
                     art.encode('utf-8').decode(STD_ENCODING),
